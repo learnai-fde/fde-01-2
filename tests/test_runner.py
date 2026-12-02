@@ -3,11 +3,15 @@
 import json
 import pytest
 
-from fde_01_2.runner import parse_triage_result, run_with_fallback_and_trace
+from fde_01_2.runner import (
+    WorkflowExecutionError,
+    parse_triage_result,
+    run_with_fallback_and_trace,
+)
 from fde_01_2.schemas import ModelResponse
 
 
-def test_parse_triage_result_valid_and_invalid() -> None:
+def test_parse_triage_result_valid_and_rejects_extra_or_bad_types() -> None:
     valid_raw = json.dumps(
         {
             "category": "billing",
@@ -23,16 +27,28 @@ def test_parse_triage_result_valid_and_invalid() -> None:
     with pytest.raises(ValueError):
         parse_triage_result("not-json")
 
-    invalid_category = json.dumps(
+    extra_field_raw = json.dumps(
         {
-            "category": "unknown_cat",
+            "category": "billing",
             "severity": "low",
-            "summary": "Bad category",
+            "summary": "Extra field should fail",
             "needs_escalation": False,
+            "unexpected_key": 123,
         }
     )
     with pytest.raises(ValueError):
-        parse_triage_result(invalid_category)
+        parse_triage_result(extra_field_raw)
+
+    wrong_type_raw = json.dumps(
+        {
+            "category": "billing",
+            "severity": "low",
+            "summary": "Non-bool escalation should fail in strict mode",
+            "needs_escalation": "yes",
+        }
+    )
+    with pytest.raises(ValueError):
+        parse_triage_result(wrong_type_raw)
 
 
 def test_primary_succeeds_without_fallback() -> None:
@@ -70,15 +86,19 @@ def test_primary_succeeds_without_fallback() -> None:
     assert trace.output_tokens == 40
 
 
-def test_fallback_used_after_primary_schema_failure() -> None:
-    def primary(_prompt: str, _attempt: int) -> ModelResponse:
+def test_fallback_used_after_primary_schema_failure_passes_feedback() -> None:
+    seen_prompts: list[str] = []
+
+    def primary(prompt_arg: str, _attempt: int) -> ModelResponse:
+        seen_prompts.append(prompt_arg)
         return ModelResponse(
             raw_content='{"category": "infra"}',
             input_tokens=80,
             output_tokens=15,
         )
 
-    def fallback(_prompt: str, _attempt: int) -> ModelResponse:
+    def fallback(prompt_arg: str, _attempt: int) -> ModelResponse:
+        seen_prompts.append(prompt_arg)
         return ModelResponse(
             raw_content=json.dumps(
                 {
@@ -108,3 +128,31 @@ def test_fallback_used_after_primary_schema_failure() -> None:
     assert trace.attempts == 3
     assert trace.input_tokens == 250
     assert trace.output_tokens == 75
+    assert "Previous attempt failed with:" in seen_prompts[1]
+
+
+def test_both_models_fail_preserves_error_trace() -> None:
+    def primary(_prompt: str, _attempt: int) -> ModelResponse:
+        return ModelResponse(raw_content="bad", input_tokens=20, output_tokens=5)
+
+    def fallback(_prompt: str, _attempt: int) -> ModelResponse:
+        return ModelResponse(raw_content="still-bad", input_tokens=30, output_tokens=5)
+
+    with pytest.raises(WorkflowExecutionError) as exc_info:
+        run_with_fallback_and_trace(
+            request_id="req-fail",
+            prompt="Broken payload",
+            primary_model_name="primary-v1",
+            primary_call=primary,
+            fallback_model_name="fallback-v1",
+            fallback_call=fallback,
+            max_primary_attempts=2,
+        )
+
+    err_trace = exc_info.value.trace
+    assert err_trace.request_id == "req-fail"
+    assert err_trace.status == "error"
+    assert err_trace.used_fallback is True
+    assert err_trace.attempts == 3
+    assert err_trace.input_tokens == 70
+    assert err_trace.output_tokens == 15
