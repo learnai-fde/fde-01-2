@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TriageResult(BaseModel):
     """Validated triage output returned by an LLM workflow."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+    )
 
     category: Literal["billing", "auth", "infra", "general"]
     severity: Literal["low", "medium", "high"]
