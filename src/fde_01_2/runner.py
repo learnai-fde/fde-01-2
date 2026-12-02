@@ -13,6 +13,14 @@ from fde_01_2.schemas import ModelResponse, RequestTrace, TriageResult
 ModelCallable = Callable[[str, int], ModelResponse]
 
 
+class RetryableModelError(Exception):
+    """Transient provider or network failure."""
+
+
+class OutputValidationError(Exception):
+    """Model output could not be parsed or validated."""
+
+
 class WorkflowExecutionError(RuntimeError):
     """Raised when primary and fallback calls fail, preserving the trace."""
 
@@ -26,12 +34,18 @@ def parse_triage_result(raw_content: str) -> TriageResult:
     try:
         payload = json.loads(raw_content)
     except json.JSONDecodeError as exc:
-        raise ValueError("Model output was not valid JSON") from exc
+        raise OutputValidationError("Model output was not valid JSON") from exc
 
     try:
         return TriageResult.model_validate(payload)
     except ValidationError as exc:
-        raise ValueError("Model output failed TriageResult schema validation") from exc
+        issues = [
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['type']}"
+            for error in exc.errors()
+        ]
+        raise OutputValidationError(
+            "Schema validation failed: " + "; ".join(issues)
+        ) from exc
 
 
 def run_with_fallback_and_trace(
@@ -51,7 +65,6 @@ def run_with_fallback_and_trace(
     total_input_tokens = 0
     total_output_tokens = 0
     attempts = 0
-    last_error: Exception | None = None
     active_prompt = prompt
 
     for attempt in range(1, max_primary_attempts + 1):
@@ -73,12 +86,14 @@ def run_with_fallback_and_trace(
                 latency_ms=elapsed_ms,
             )
             return parsed, trace
-        except Exception as exc:
-            last_error = exc
+        except OutputValidationError as exc:
             active_prompt = (
-                f"{prompt}\n\nPrevious attempt failed with: {exc}. "
-                "Return strict JSON matching TriageResult with no extra keys."
+                f"{prompt}\n\n"
+                "The previous response failed schema validation. "
+                f"Issues: {exc}. Return valid JSON matching TriageResult."
             )
+        except RetryableModelError:
+            active_prompt = prompt
 
     try:
         attempts += 1
@@ -113,4 +128,4 @@ def run_with_fallback_and_trace(
         raise WorkflowExecutionError(
             "Both primary and fallback model calls failed",
             trace=error_trace,
-        ) from (fb_exc or last_error)
+        ) from fb_exc
