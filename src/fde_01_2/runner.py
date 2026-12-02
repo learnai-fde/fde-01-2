@@ -13,6 +13,14 @@ from fde_01_2.schemas import ModelResponse, RequestTrace, TriageResult
 ModelCallable = Callable[[str, int], ModelResponse]
 
 
+class WorkflowExecutionError(RuntimeError):
+    """Raised when primary and fallback calls fail, preserving the trace."""
+
+    def __init__(self, message: str, trace: RequestTrace) -> None:
+        super().__init__(message)
+        self.trace = trace
+
+
 def parse_triage_result(raw_content: str) -> TriageResult:
     """Parse raw JSON text and validate against TriageResult."""
     try:
@@ -44,11 +52,12 @@ def run_with_fallback_and_trace(
     total_output_tokens = 0
     attempts = 0
     last_error: Exception | None = None
+    active_prompt = prompt
 
     for attempt in range(1, max_primary_attempts + 1):
         attempts = attempt
         try:
-            resp = primary_call(prompt, attempt)
+            resp = primary_call(active_prompt, attempt)
             total_input_tokens += resp.input_tokens
             total_output_tokens += resp.output_tokens
             parsed = parse_triage_result(resp.raw_content)
@@ -66,10 +75,14 @@ def run_with_fallback_and_trace(
             return parsed, trace
         except Exception as exc:
             last_error = exc
+            active_prompt = (
+                f"{prompt}\n\nPrevious attempt failed with: {exc}. "
+                "Return strict JSON matching TriageResult with no extra keys."
+            )
 
     try:
         attempts += 1
-        fb_resp = fallback_call(prompt, attempts)
+        fb_resp = fallback_call(active_prompt, attempts)
         total_input_tokens += fb_resp.input_tokens
         total_output_tokens += fb_resp.output_tokens
         parsed = parse_triage_result(fb_resp.raw_content)
@@ -86,4 +99,18 @@ def run_with_fallback_and_trace(
         )
         return parsed, trace
     except Exception as fb_exc:
-        raise RuntimeError("Both primary and fallback model calls failed") from (fb_exc or last_error)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        error_trace = RequestTrace(
+            request_id=request_id,
+            model=fallback_model_name,
+            used_fallback=True,
+            attempts=attempts,
+            status="error",
+            input_tokens=total_input_tokens,
+            output_tokens=total_output_tokens,
+            latency_ms=elapsed_ms,
+        )
+        raise WorkflowExecutionError(
+            "Both primary and fallback model calls failed",
+            trace=error_trace,
+        ) from (fb_exc or last_error)
