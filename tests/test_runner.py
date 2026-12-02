@@ -4,6 +4,8 @@ import json
 import pytest
 
 from fde_01_2.runner import (
+    OutputValidationError,
+    RetryableModelError,
     WorkflowExecutionError,
     parse_triage_result,
     run_with_fallback_and_trace,
@@ -24,7 +26,7 @@ def test_parse_triage_result_valid_and_rejects_extra_or_bad_types() -> None:
     assert parsed.category == "billing"
     assert parsed.needs_escalation is True
 
-    with pytest.raises(ValueError):
+    with pytest.raises(OutputValidationError):
         parse_triage_result("not-json")
 
     extra_field_raw = json.dumps(
@@ -36,8 +38,9 @@ def test_parse_triage_result_valid_and_rejects_extra_or_bad_types() -> None:
             "unexpected_key": 123,
         }
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(OutputValidationError) as exc_info:
         parse_triage_result(extra_field_raw)
+    assert "unexpected_key" in str(exc_info.value)
 
     wrong_type_raw = json.dumps(
         {
@@ -47,7 +50,7 @@ def test_parse_triage_result_valid_and_rejects_extra_or_bad_types() -> None:
             "needs_escalation": "yes",
         }
     )
-    with pytest.raises(ValueError):
+    with pytest.raises(OutputValidationError):
         parse_triage_result(wrong_type_raw)
 
 
@@ -128,15 +131,77 @@ def test_fallback_used_after_primary_schema_failure_passes_feedback() -> None:
     assert trace.attempts == 3
     assert trace.input_tokens == 250
     assert trace.output_tokens == 75
-    assert "Previous attempt failed with:" in seen_prompts[1]
+    assert "The previous response failed schema validation." in seen_prompts[1]
 
 
-def test_both_models_fail_preserves_error_trace() -> None:
-    def primary(_prompt: str, _attempt: int) -> ModelResponse:
-        return ModelResponse(raw_content="bad", input_tokens=20, output_tokens=5)
+def test_retryable_error_keeps_original_prompt_without_schema_feedback() -> None:
+    seen_prompts: list[str] = []
+
+    def primary(prompt_arg: str, attempt: int) -> ModelResponse:
+        seen_prompts.append(prompt_arg)
+        if attempt == 1:
+            raise RetryableModelError("Rate limited")
+        return ModelResponse(
+            raw_content=json.dumps(
+                {
+                    "category": "general",
+                    "severity": "low",
+                    "summary": "Transient rate limit recovered",
+                    "needs_escalation": False,
+                }
+            ),
+            input_tokens=50,
+            output_tokens=25,
+        )
 
     def fallback(_prompt: str, _attempt: int) -> ModelResponse:
-        return ModelResponse(raw_content="still-bad", input_tokens=30, output_tokens=5)
+        raise AssertionError("Fallback should not run when primary succeeds on retry")
+
+    result, trace = run_with_fallback_and_trace(
+        request_id="req-retry",
+        prompt="Base prompt text",
+        primary_model_name="primary-v1",
+        primary_call=primary,
+        fallback_model_name="fallback-v1",
+        fallback_call=fallback,
+        max_primary_attempts=2,
+    )
+    assert result.category == "general"
+    assert trace.attempts == 2
+    assert seen_prompts == ["Base prompt text", "Base prompt text"]
+
+
+def test_non_retryable_error_propagates_immediately() -> None:
+    call_count = 0
+
+    def primary(_prompt: str, _attempt: int) -> ModelResponse:
+        nonlocal call_count
+        call_count += 1
+        raise PermissionError("Invalid API key")
+
+    def fallback(_prompt: str, _attempt: int) -> ModelResponse:
+        raise AssertionError("Fallback should not run on non-retryable error")
+
+    with pytest.raises(PermissionError):
+        run_with_fallback_and_trace(
+            request_id="req-auth-err",
+            prompt="Check auth",
+            primary_model_name="primary-v1",
+            primary_call=primary,
+            fallback_model_name="fallback-v1",
+            fallback_call=fallback,
+            max_primary_attempts=3,
+        )
+
+    assert call_count == 1
+
+
+def test_both_models_fail_preserves_error_trace_even_on_unexpected_fallback_error() -> None:
+    def primary(_prompt: str, _attempt: int) -> ModelResponse:
+        raise RetryableModelError("Primary timed out")
+
+    def fallback(_prompt: str, _attempt: int) -> ModelResponse:
+        raise RuntimeError("Unexpected fallback bug")
 
     with pytest.raises(WorkflowExecutionError) as exc_info:
         run_with_fallback_and_trace(
@@ -154,5 +219,5 @@ def test_both_models_fail_preserves_error_trace() -> None:
     assert err_trace.status == "error"
     assert err_trace.used_fallback is True
     assert err_trace.attempts == 3
-    assert err_trace.input_tokens == 70
-    assert err_trace.output_tokens == 15
+    assert err_trace.input_tokens == 0
+    assert err_trace.output_tokens == 0
